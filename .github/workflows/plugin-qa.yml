@@ -54,7 +54,8 @@ permissions:
 jobs:
   qa:
     name: Plugin QA (${{ inputs.profile }})
-    runs-on: ubuntu-latest
+    # Pinned: Playwright's browser dependencies are not packaged for newer images yet.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,7 +119,9 @@ jobs:
         with:
           node-version: '24'
 
+      # Best effort: without it the accessibility check is reported as a skip, never a pass.
       - name: Playwright for the accessibility scan
+        continue-on-error: true
         run: |
           mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
           npm init -y > /dev/null && npm install --silent playwright@1.58.2
