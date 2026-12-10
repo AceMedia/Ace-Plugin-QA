@@ -232,6 +232,7 @@ class Suite:
 		self.meta = {'plugin': self.headers.get('Plugin Name', self.slug), 'slug': self.slug, 'version': self.version,
 			'zip': str(self.zip), 'sha256': self.sha, 'profile': args.profile, 'runner_revision': ENV['UPSTREAM_REV'],
 			'plugin_check': ENV['PLUGIN_CHECK_VERSION'], 'started': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+			'layout': 'flat (no top folder)' if self.flat else 'single top folder',
 			'host': '%s %s' % (os.uname().sysname, os.uname().machine), 'rig_php': args.php, 'wordpress': {}}
 
 	# -- bookkeeping
@@ -255,11 +256,12 @@ class Suite:
 	def read_zip(self):
 		with zipfile.ZipFile(self.zip) as z:
 			tops = {n.split('/')[0] for n in z.namelist()}
-			if len(tops) != 1:
-				raise SystemExit('ZIP must hold exactly one top folder, found %s' % sorted(tops))
-			slug = tops.pop()
+			# A flat ZIP (wp-scripts plugin-zip's default) installs into a folder named after the ZIP file.
+			self.flat = len(tops) != 1 or not any('/' in n for n in z.namelist())
+			slug = re.sub(r'-\d[\w.]*$', '', self.zip.stem) if self.flat else tops.pop()
+			depth = 0 if self.flat else 1
 			for name in z.namelist():
-				if name.count('/') == 1 and name.endswith('.php'):
+				if name.count('/') == depth and name.endswith('.php'):
 					head = z.read(name)[:8192].decode('utf-8', 'replace')
 					if re.search(r'^\s*\*?\s*Plugin Name:', head, re.M):
 						h = dict(re.findall(r'^\s*\*?\s*(Plugin Name|Version|Requires at least|Requires PHP|Network):\s*(.+?)\s*$', head, re.M))
@@ -370,7 +372,7 @@ class Suite:
 		t = '%s %s' % (label, site.version)
 		self.guarded('baseline site', t, lambda: self.assert_pages(site, 'before install', active=False))
 		def fresh():
-			self.install_zip(site, self.zip)
+			self.install_zip(site, self.install_source)
 			got = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
 			assert got == self.version, 'installed version is %s' % got
 			assert site.wp('plugin', 'is-active', self.slug)[0] == 0, 'not active after activation'
@@ -471,15 +473,17 @@ class Suite:
 		t = 'latest %s' % site.version
 		def go():
 			site.must('plugin', 'install', 'plugin-check', '--version=%s' % ENV['PLUGIN_CHECK_VERSION'], '--activate', infra=True)
-			site.must('plugin', 'install', str(self.zip), '--force')
+			site.must('plugin', 'install', str(self.install_source), '--force')
 			code, out, err = site.wp('plugin', 'check', self.slug, '--format=json', timeout=1200)
-			errors, warnings, first = 0, 0, []
+			errors, warnings, first, current = 0, 0, [], '?'
 			for line in out.splitlines():
-				if line.startswith('['):
+				if line.startswith('FILE:'):
+					current = line[5:].strip()
+				elif line.startswith('['):
 					for item in json.loads(line):
 						if item.get('type') == 'ERROR':
 							errors += 1
-							first.append('%s:%s %s' % (item.get('file', '?'), item.get('line', '?'), item.get('code')))
+							first.append('%s:%s %s' % (item.get('file', current), item.get('line', '?'), item.get('code')))
 						else:
 							warnings += 1
 			if code and not errors and 'Checks complete' not in out + err and 'Success' not in out + err and out.strip() == '':
@@ -497,13 +501,18 @@ class Suite:
 						return found[-1], Path(found[-1]).name
 				if 'github_release' in source:
 					api = 'https://api.github.com/repos/%s/releases?per_page=10' % source['github_release']
-					for rel in json.loads(urllib.request.urlopen(urllib.request.Request(api, headers={'User-Agent': 'ace-plugin-qa'}), timeout=30).read()):
+					token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN') or (run(['gh', 'auth', 'token'])[1].strip() if shutil.which('gh') else '')
+					auth = {'Authorization': 'Bearer ' + token} if token else {}
+					for rel in json.loads(urllib.request.urlopen(urllib.request.Request(api, headers=dict(auth, **{'User-Agent': 'ace-plugin-qa'})), timeout=30).read()):
 						if rel.get('draft') or rel.get('prerelease') or rel['tag_name'].lstrip('v') == self.version:
 							continue
 						asset = next((a for a in rel['assets'] if a['name'].endswith('.zip')), None)
 						if asset:
 							dest = work / asset['name']
-							dest.write_bytes(urllib.request.urlopen(asset['browser_download_url'], timeout=120).read())
+							req = urllib.request.Request(asset['url'], headers={'User-Agent': 'ace-plugin-qa', 'Accept': 'application/octet-stream'})
+							for k, v in auth.items():  # not forwarded to the storage redirect
+								req.add_unredirected_header(k, v)
+							dest.write_bytes(urllib.request.urlopen(req, timeout=120).read())
 							return str(dest), '%s %s' % (source['github_release'], rel['tag_name'])
 				if 'wporg' in source:
 					return source['wporg'], 'wordpress.org ' + source['wporg']
@@ -512,17 +521,27 @@ class Suite:
 		return None, None
 
 	def upgrade(self, rig, label, version, work):
-		old, name = self.previous_zip(work)
+		try:
+			old, name = self.previous_zip(work)
+		except Infra as e:
+			self.record('upgrade from previous', label, INFRA, str(e))
+			return
 		if not old:
 			self.record('upgrade from previous', label, SKIP, 'no upgrade_from source declared or found')
 			return
 		site = rig.site('upgrade-' + label, version)
 		t = '%s %s' % (label, site.version)
 		def go():
+			if old.endswith('.zip') and os.path.exists(old):
+				with zipfile.ZipFile(old) as z:
+					tops = {n.split('/')[0] for n in z.namelist()}
+				old_slug = tops.pop() if len(tops) == 1 and any('/' in n for n in z.namelist()) else re.sub(r'-\d[\w.]*$', '', Path(old).stem)
+				assert old_slug == self.slug, ('%s installs as folder "%s" but this ZIP installs as "%s": WordPress treats them as '
+					'two plugins, so sites would not upgrade in place' % (name, old_slug, self.slug))
 			self.install_zip(site, old)
 			before = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
 			self.assert_pages(site, 'old version')
-			site.must('plugin', 'install', str(self.zip), '--force')
+			site.must('plugin', 'install', str(self.install_source), '--force')
 			after = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
 			assert after == self.version, 'version after upgrade is %s' % after
 			assert site.wp('plugin', 'is-active', self.slug)[0] == 0, 'plugin not active after upgrade'
@@ -540,7 +559,7 @@ class Suite:
 		def go():
 			site.must('site', 'create', '--slug=second', '--title=Second QA site')
 			network = self.headers.get('Network', '').lower() == 'true' or self.cfg.get('multisite') == 'network'
-			site.must('plugin', 'install', str(self.zip), '--force')
+			site.must('plugin', 'install', str(self.install_source), '--force')
 			if network:
 				site.must('plugin', 'activate', self.slug, '--network')
 			else:
@@ -584,7 +603,14 @@ class Suite:
 		work = Path(tempfile.mkdtemp(prefix='ace-qa-', dir=self.a.scratch))
 		self.work = work
 		with zipfile.ZipFile(self.zip) as z:
-			z.extractall(work / 'unzipped')
+			z.extractall(work / 'unzipped' / self.slug if self.flat else work / 'unzipped')
+		if self.flat:
+			# Install from a copy named for the slug, as WordPress would name the folder.
+			named = work / ('%s.zip' % self.slug)
+			shutil.copy(self.zip, named)
+			self.install_source = named
+		else:
+			self.install_source = self.zip
 		rig = None
 		try:
 			self.package_checks()
@@ -641,7 +667,7 @@ class Suite:
 		m = self.meta
 		lines = ['# %s %s: %s profile' % (m['plugin'], m['version'], m['profile']), '',
 			'| | |', '|---|---|',
-			'| Package | `%s` |' % Path(m['zip']).name, '| ZIP sha256 | `%s` |' % m['sha256'],
+			'| Package | `%s` |' % Path(m['zip']).name, '| ZIP sha256 | `%s` |' % m['sha256'], '| Layout | %s |' % m['layout'],
 			'| WordPress | %s |' % ', '.join('%s = %s' % kv for kv in m['wordpress'].items()),
 			'| PHP (rig) | %s |' % m['php_versions']['rig'],
 			'| Core runner | wordpress-develop `%s` (tools/plugin-compatibility) |' % m['runner_revision'][:12],

@@ -137,6 +137,7 @@ jobs:
       - name: Test the ZIP
         env:
           ACE_QA_PHP: php${{ inputs.php }}
+          GH_TOKEN: ${{ github.token }}
           PROFILE: ${{ inputs.profile }}
           WP: ${{ inputs.wp }}
           STRICT: ${{ inputs.strict-nightly }}
