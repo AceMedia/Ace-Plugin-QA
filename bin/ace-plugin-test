@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Test a built Ace plugin ZIP against stable and nightly WordPress, each in a disposable environment.
+
+    ace-plugin-test --zip dist/my-plugin-1.2.3.zip                 full release suite (stable + nightly)
+    ace-plugin-test --zip dist/my-plugin-1.2.3.zip --profile dev   focused checks while developing
+    ace-plugin-test --self-test                                    prove the pinned upstream runner still catches breakage
+
+Run it from the plugin's source checkout (or pass --source). The plugin describes itself in
+.ace-plugin-qa.json at the root of that checkout; see docs/CONFIG.md. Nothing outside the scratch directory
+is touched: each WordPress gets its own private MariaDB, its own database and its own PHP built-in server.
+
+Exit status: 0 all good (skips allowed, nightly-only failures are warnings), 1 a genuine regression,
+2 infrastructure failure only. --strict-nightly turns nightly-only failures into exit 1.
+"""
+from __future__ import annotations
+
+import argparse, datetime, glob, hashlib, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time
+import urllib.error, urllib.request, zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+CACHE = Path(os.environ.get('ACE_QA_CACHE', Path.home() / '.cache' / 'ace-plugin-qa'))
+ENV = dict(l.split('=', 1) for l in (HERE / 'lib' / 'upstream.env').read_text().splitlines() if '=' in l and not l.startswith('#'))
+PASS, FAIL, SKIP, INFRA = 'PASS', 'FAIL', 'SKIP', 'INFRA'
+SUPPORTED_PHP = ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5']
+
+
+class Infra(Exception):
+	"""The environment broke, not the plugin."""
+
+
+def run(cmd, cwd=None, env=None, timeout=900, input=None):
+	try:
+		p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input,
+			shell=isinstance(cmd, str))
+		return p.returncode, p.stdout, p.stderr
+	except subprocess.TimeoutExpired as e:
+		return 124, e.stdout or '', 'timed out after %ss' % timeout
+
+
+def free_port():
+	with socket.socket() as s:
+		s.bind(('127.0.0.1', 0))
+		return s.getsockname()[1]
+
+
+def tail(text, n=6):
+	lines = [l for l in (text or '').strip().splitlines() if l.strip()]
+	return ' | '.join(lines[-n:])[:900]
+
+
+# ---------------------------------------------------------------- the disposable environment
+
+class Rig:
+	"""A private MariaDB (or an external one in CI) plus a PHP and WP-CLI on PATH."""
+
+	def __init__(self, work, php, db_host=None, db_user='root', db_pass=''):
+		self.work, self.php = Path(work), php
+		self.bin = self.work / 'bin'
+		self.bin.mkdir(parents=True, exist_ok=True)
+		wp = shutil.which('wp') or ''
+		if not wp:
+			raise Infra('WP-CLI is not installed (need `wp` on PATH)')
+		(self.bin / 'php').symlink_to(shutil.which(php) or php)
+		# A launcher, so the upstream runner and our own calls get the same PHP.
+		(self.bin / 'wp').write_text('#!/bin/sh\nexec %s -d memory_limit=-1 %s "$@"\n' % (shlex.quote(shutil.which(php) or php), shlex.quote(wp)))
+		(self.bin / 'wp').chmod(0o755)
+		self.env = dict(os.environ, PATH='%s:%s' % (self.bin, os.environ['PATH']), WP_CLI_CACHE_DIR=str(CACHE / 'wp-cli'))
+		self.mariadb = None
+		self.db_user, self.db_pass = db_user, db_pass
+		if db_host:
+			self.db_host = db_host
+		else:
+			self._start_mariadb()
+		self.servers, self.sites = [], []
+
+	def _start_mariadb(self):
+		data = self.work / 'mysql'
+		# Unix socket paths are capped at 107 bytes, so the socket lives in a short temporary folder.
+		self.sockdir = tempfile.mkdtemp(prefix='aceqa-')
+		sock = Path(self.sockdir) / 'db.sock'
+		code, out, err = run(['mariadb-install-db', '--no-defaults', '--datadir=%s' % data, '--auth-root-authentication-method=normal',
+			'--skip-test-db', '--user=%s' % os.environ.get('USER', 'nobody')], timeout=300)
+		if code:
+			raise Infra('mariadb-install-db failed: ' + tail(err or out))
+		self.mariadb = subprocess.Popen(['mariadbd', '--no-defaults', '--datadir=%s' % data, '--socket=%s' % sock, '--skip-networking',
+			'--pid-file=%s' % (self.work / 'mysql.pid'), '--log-error=%s' % (self.work / 'mysql.err'), '--innodb-buffer-pool-size=64M'],
+			stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+		for _ in range(120):
+			if sock.exists() and run(['mariadb-admin', '--no-defaults', '-S', str(sock), '-uroot', 'ping'])[0] == 0:
+				break
+			time.sleep(0.5)
+		else:
+			raise Infra('private MariaDB did not start: ' + tail((self.work / 'mysql.err').read_text() if (self.work / 'mysql.err').exists() else ''))
+		self.db_host = 'localhost:%s' % sock
+
+	def sql(self, statement):
+		if self.mariadb:
+			cmd = ['mariadb', '--no-defaults', '-S', self.db_host.split(':', 1)[1], '-uroot', '-e', statement]
+		else:
+			host, _, port = self.db_host.partition(':')
+			cmd = ['mysql', '-h', host, '-P', port or '3306', '-u', self.db_user, '-p%s' % self.db_pass, '-e', statement]
+		code, out, err = run(cmd)
+		if code:
+			raise Infra('database: ' + tail(err))
+
+	def site(self, name, version, multisite=False):
+		s = Site(self, name, version, multisite)
+		self.sites.append(s)
+		return s
+
+	def close(self):
+		for s in self.sites:
+			s.stop()
+		if self.mariadb:
+			self.mariadb.terminate()
+			try:
+				self.mariadb.wait(30)
+			except subprocess.TimeoutExpired:
+				self.mariadb.kill()
+			shutil.rmtree(self.sockdir, ignore_errors=True)
+
+
+class Site:
+	HOST = 'site.test'
+
+	def __init__(self, rig, name, version, multisite):
+		self.rig, self.name, self.multisite = rig, name, multisite
+		self.dir = rig.work / name
+		self.db = 'qa_' + re.sub(r'\W', '_', name)
+		self.port = free_port()
+		self.log = self.dir / 'wp-content' / 'debug.log'
+		self.server = None
+		self.log_offset = 0
+		rig.sql('DROP DATABASE IF EXISTS `%s`; CREATE DATABASE `%s`' % (self.db, self.db))
+		self.dir.mkdir(parents=True)
+		self.must('core', 'download', '--version=%s' % version, infra=True, timeout=600)
+		self.must('config', 'create', '--dbname=%s' % self.db, '--dbuser=%s' % rig.db_user, '--dbpass=%s' % rig.db_pass,
+			'--dbhost=%s' % rig.db_host, '--skip-check', infra=True)
+		for key, value in (('WP_DEBUG', 'true'), ('WP_DEBUG_LOG', 'true'), ('WP_DEBUG_DISPLAY', 'false'),
+				('DISABLE_WP_CRON', 'true'), ('WP_ENVIRONMENT_TYPE', "'local'"), ('WP_DISABLE_FATAL_ERROR_HANDLER', 'true')):
+			self.must('config', 'set', key, value, '--raw', infra=True)
+		url = 'http://%s' % self.HOST
+		install = ['core', 'multisite-install' if multisite else 'install', '--url=%s' % url, '--title=Ace QA',
+			'--admin_user=admin', '--admin_password=password', '--admin_email=qa@example.org', '--skip-email']
+		# Subdomain mode keeps the main site's permalinks free of the /blog/ prefix.
+		install += ['--subdomains'] if multisite else []
+		self.must(*install, infra=True)
+		(self.dir / 'wp-content' / 'plugins').mkdir(parents=True, exist_ok=True)
+		self.must('rewrite', 'structure', '/%postname%/', infra=True)
+		# Synthetic content only.
+		self.wp('post', 'create', '--post_title=QA sample post', '--post_status=publish', '--post_content=<p>Synthetic text for testing.</p>')
+		self.wp('post', 'create', '--post_type=page', '--post_title=QA sample page', '--post_status=publish', '--post_content=<p>Synthetic page.</p>')
+		self.version = self.wp('core', 'version')[1].strip()
+		self.start()
+
+	def wp(self, *args, timeout=600, env=None, url=None):
+		cmd = ['wp', '--path=%s' % self.dir] + (['--url=%s' % url] if url else []) + list(args)
+		return run(cmd, env=dict(self.rig.env, **(env or {})), timeout=timeout)
+
+	def must(self, *args, infra=False, timeout=600):
+		code, out, err = self.wp(*args, timeout=timeout)
+		if code:
+			msg = 'wp %s: %s' % (' '.join(args[:3]), tail(err or out))
+			raise Infra(msg) if infra else AssertionError(msg)
+		return out
+
+	def start(self):
+		router = self.rig.work / 'router.php'
+		if not router.exists():
+			router.write_text('<?php\n$f = $_SERVER["DOCUMENT_ROOT"] . parse_url($_SERVER["REQUEST_URI"], PHP_URL_PATH);\n'
+				'if (is_file($f) && substr($f, -4) !== ".php") return false;\n'
+				'if (is_dir($f) && is_file(rtrim($f, "/") . "/index.php")) { $f = rtrim($f, "/") . "/index.php"; }\n'
+				'if (is_file($f)) { $_SERVER["SCRIPT_NAME"] = substr($f, strlen($_SERVER["DOCUMENT_ROOT"])); chdir(dirname($f)); require $f; return; }\n'
+				'$_SERVER["SCRIPT_NAME"] = "/index.php"; require $_SERVER["DOCUMENT_ROOT"] . "/index.php";\n')
+		self.server = subprocess.Popen(['php', '-S', '127.0.0.1:%d' % self.port, '-t', str(self.dir), str(router)], env=dict(self.rig.env, PHP_CLI_SERVER_WORKERS='4'),
+			stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+		for _ in range(50):
+			try:
+				socket.create_connection(('127.0.0.1', self.port), 0.2).close()
+				return
+			except OSError:
+				time.sleep(0.1)
+		raise Infra('PHP built-in server did not start')
+
+	def stop(self):
+		if self.server:
+			try:
+				os.killpg(self.server.pid, signal.SIGTERM)
+			except ProcessLookupError:
+				pass
+			self.server = None
+
+	def get(self, path, host=None):
+		class NoRedirect(urllib.request.HTTPRedirectHandler):
+			def redirect_request(self, *a, **k):
+				return None
+		req = urllib.request.Request('http://127.0.0.1:%d%s' % (self.port, path), headers={'Host': host or self.HOST, 'User-Agent': 'ace-plugin-qa'})
+		try:
+			r = urllib.request.build_opener(NoRedirect).open(req, timeout=60)
+			return r.status, r.read().decode('utf-8', 'replace')
+		except urllib.error.HTTPError as e:
+			return e.code, e.read().decode('utf-8', 'replace')
+		except Exception as e:
+			return 0, str(e)
+
+	def new_log(self, slug):
+		"""PHP errors since the last call: (fatals, plugin warnings, other notices)."""
+		if not self.log.exists():
+			return [], [], []
+		text = self.log.read_text(errors='replace')
+		fresh, self.log_offset = text[self.log_offset:], len(text)
+		entries = re.split(r'\n(?=\[)', fresh)
+		fatal = [e.strip() for e in entries if re.search(r'PHP (Fatal|Parse) error', e)]
+		mine = [e.strip() for e in entries if e not in fatal and re.search(r'PHP (Warning|Notice|Deprecated)', e) and '/plugins/%s/' % slug in e]
+		other = [e.strip() for e in entries if e.strip() and e.strip() not in fatal + mine]
+		return fatal, mine, other
+
+
+# ---------------------------------------------------------------- the suite
+
+class Suite:
+	def __init__(self, args):
+		self.a = args
+		self.results = []
+		self.source = Path(args.source).resolve()
+		cfg = self.source / '.ace-plugin-qa.json'
+		self.cfg = json.loads(cfg.read_text()) if cfg.exists() else {}
+		self.zip = Path(args.zip).resolve()
+		self.sha = hashlib.sha256(self.zip.read_bytes()).hexdigest()
+		self.slug, self.version, self.headers = self.read_zip()
+		self.meta = {'plugin': self.headers.get('Plugin Name', self.slug), 'slug': self.slug, 'version': self.version,
+			'zip': str(self.zip), 'sha256': self.sha, 'profile': args.profile, 'runner_revision': ENV['UPSTREAM_REV'],
+			'plugin_check': ENV['PLUGIN_CHECK_VERSION'], 'started': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+			'host': '%s %s' % (os.uname().sysname, os.uname().machine), 'rig_php': args.php, 'wordpress': {}}
+
+	# -- bookkeeping
+	def record(self, check, target, status, detail=''):
+		self.results.append({'check': check, 'target': target, 'status': status, 'detail': detail})
+		mark = {'PASS': 'ok  ', 'FAIL': 'FAIL', 'SKIP': 'skip', 'INFRA': 'INFR'}[status]
+		print('[%s] %-9s %-34s %s' % (mark, target, check, detail[:160]), flush=True)
+
+	def guarded(self, check, target, fn):
+		try:
+			outcome = fn()
+			status, detail = outcome if isinstance(outcome, tuple) else (PASS, outcome or '')
+			self.record(check, target, status, detail)
+		except AssertionError as e:
+			self.record(check, target, FAIL, str(e))
+		except Infra as e:
+			self.record(check, target, INFRA, str(e))
+		except Exception as e:  # a harness bug is an infrastructure failure, never a pass
+			self.record(check, target, INFRA, '%s: %s' % (type(e).__name__, e))
+
+	def read_zip(self):
+		with zipfile.ZipFile(self.zip) as z:
+			tops = {n.split('/')[0] for n in z.namelist()}
+			if len(tops) != 1:
+				raise SystemExit('ZIP must hold exactly one top folder, found %s' % sorted(tops))
+			slug = tops.pop()
+			for name in z.namelist():
+				if name.count('/') == 1 and name.endswith('.php'):
+					head = z.read(name)[:8192].decode('utf-8', 'replace')
+					if re.search(r'^\s*\*?\s*Plugin Name:', head, re.M):
+						h = dict(re.findall(r'^\s*\*?\s*(Plugin Name|Version|Requires at least|Requires PHP|Network):\s*(.+?)\s*$', head, re.M))
+						return slug, h.get('Version', '?'), h
+		raise SystemExit('No plugin header found in the ZIP')
+
+	def fmt(self, text):
+		return text.replace('{zip}', shlex.quote(str(self.zip))).replace('{slug}', self.slug).replace('{version}', self.version)
+
+	# -- package-level checks (no WordPress)
+	def package_checks(self):
+		for cmd in self.cfg.get('package_checks', []):
+			def go(cmd=cmd):
+				code, out, err = run(self.fmt(cmd), cwd=self.source)
+				assert code == 0, tail(out + err)
+				return tail(out, 2)
+			self.guarded('package: ' + cmd.split()[1 if cmd.startswith(('python', 'php', 'node', 'bash')) else 0].split('/')[-1], 'zip', go)
+
+	def php_lint(self, work):
+		root = work / 'unzipped'
+		files = [str(p) for p in (root / self.slug).rglob('*.php')]
+		floor = self.headers.get('Requires PHP', '7.4')
+		wanted = self.cfg.get('php_lint') or [v for v in SUPPORTED_PHP if tuple(map(int, v.split('.'))) >= tuple(map(int, floor.split('.')[:2]))]
+		if self.a.profile == 'dev':
+			wanted = [self.a.php.replace('php', '')]
+		for version in wanted:
+			binary = shutil.which('php' + version)
+			if not binary:
+				self.record('php lint %s' % version, 'zip', SKIP, 'php%s is not installed here; CI covers it' % version)
+				continue
+			def go(binary=binary):
+				bad = []
+				for i in range(0, len(files), 50):
+					for f in files[i:i + 50]:
+						code, out, err = run([binary, '-l', f])
+						if code:
+							bad.append(tail(out + err, 1).replace(str(root) + '/', ''))
+				assert not bad, '%d file(s): %s' % (len(bad), '; '.join(bad[:5]))
+				return '%d files' % len(files)
+			self.guarded('php lint %s' % version, 'zip', go)
+
+	def source_tests(self):
+		t = self.cfg.get('source_tests', {})
+		names = []
+		if t.get('standalone_list'):
+			names = [l.strip() for l in (self.source / t['standalone_list']).read_text().splitlines() if l.strip() and not l.startswith('#')]
+		cmds = [(n, t['standalone_cmd'].replace('{name}', n)) for n in names] + [(c.split()[-1].split('/')[-1], c) for c in t.get('commands', [])]
+		if not cmds:
+			self.record('source tests', 'source', SKIP, 'none declared in .ace-plugin-qa.json')
+			return
+		php_env = dict(os.environ, PATH='%s:%s' % (self.rig_bin, os.environ['PATH']))
+		failed = []
+		for name, cmd in cmds:
+			code, out, err = run(cmd, cwd=self.source, env=php_env, timeout=300, input='')
+			if code:
+				failed.append('%s (%s)' % (name, tail(out + err, 1)[:140]))
+		self.record('source tests (%d)' % len(cmds), 'source', FAIL if failed else PASS, '; '.join(failed[:6]))
+
+	# -- per-WordPress checks
+	def install_zip(self, site, zip_path, network=False):
+		site.must('plugin', 'install', str(zip_path), '--force')
+		site.must('plugin', 'activate', self.slug, *(['--network'] if network else []))
+
+	def assert_pages(self, site, label, host=None, active=True):
+		problems = []
+		declared = self.cfg.get('frontend', []) if active else []
+		for path in ['/', '/wp-login.php'] + [f['path'] for f in declared]:
+			code, body = site.get(path, host)
+			spec = next((f for f in self.cfg.get('frontend', []) if f['path'] == path), {})
+			ok = code == spec.get('status', code if code in (200, 301, 302) else 200)
+			if not ok:
+				problems.append('%s -> HTTP %s' % (path, code))
+			for needle in spec.get('contains', []):
+				if code == 200 and needle not in body:
+					problems.append('%s lacks %r' % (path, needle))
+		fatal, mine, other = site.new_log(self.slug)
+		if fatal:
+			problems.append('PHP fatal: ' + tail(fatal[0], 2))
+		if mine:
+			problems.append('%d PHP warning/notice(s) from the plugin, first: %s' % (len(mine), tail(mine[0], 1)[:200]))
+		assert not problems, label + ': ' + '; '.join(problems)
+		return '%d page(s) ok%s' % (2 + len(declared), ', %d core notice(s) ignored' % len(other) if other else '')
+
+	def activation_contract(self, site, url=None):
+		c = self.cfg.get('activation', {})
+		problems = []
+		for opt in c.get('options', []):
+			if site.wp('option', 'get', opt, url=url)[0]:
+				problems.append('option %s missing' % opt)
+		if c.get('cron'):
+			hooks = site.wp('cron', 'event', 'list', '--fields=hook', '--format=csv', url=url)[1]
+			problems += ['cron %s not scheduled' % h for h in c['cron'] if h not in hooks]
+		for ns in c.get('rest', []):
+			code, body = site.get('/?rest_route=' + ns, host=url.split('/')[2] if url else None)
+			if code != 200 or '"routes"' not in body:
+				problems.append('REST %s -> HTTP %s' % (ns, code))
+		for cli in c.get('cli', []):
+			code, out, err = site.wp(*shlex.split(cli), url=url)
+			if code:
+				problems.append('wp %s failed: %s' % (cli, tail(err or out, 1)))
+		assert not problems, '; '.join(problems)
+		return '%d option(s), %d cron hook(s), %d REST namespace(s), %d CLI command(s)' % (
+			len(c.get('options', [])), len(c.get('cron', [])), len(c.get('rest', [])), len(c.get('cli', [])))
+
+	def lifecycle(self, rig, label, version):
+		site = rig.site('life-' + label, version)
+		self.meta['wordpress'][label] = site.version
+		t = '%s %s' % (label, site.version)
+		self.guarded('baseline site', t, lambda: self.assert_pages(site, 'before install', active=False))
+		def fresh():
+			self.install_zip(site, self.zip)
+			got = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
+			assert got == self.version, 'installed version is %s' % got
+			assert site.wp('plugin', 'is-active', self.slug)[0] == 0, 'not active after activation'
+			return 'version %s active' % self.version
+		self.guarded('fresh install + activate', t, fresh)
+		self.guarded('pages with plugin active', t, lambda: self.assert_pages(site, 'active'))
+		self.guarded('settings, cron, REST, CLI', t, lambda: self.activation_contract(site))
+		if self.a.profile != 'dev':
+			self.guarded('functional tests', t, lambda: self.functional(site))
+			if self.cfg.get('a11y'):
+				self.guarded('accessibility (axe)', t, lambda: self.a11y(site))
+			else:
+				self.record('accessibility (axe)', t, SKIP, 'no a11y pages declared')
+		def deactivate():
+			site.must('plugin', 'deactivate', self.slug)
+			left = []
+			if self.cfg.get('deactivation', {}).get('cron_cleared'):
+				hooks = site.wp('cron', 'event', 'list', '--fields=hook', '--format=csv')[1]
+				left = [h for h in self.cfg['deactivation']['cron_cleared'] if h in hooks]
+			assert not left, 'cron left behind: ' + ', '.join(left)
+			return self.assert_pages(site, 'after deactivate', active=False)
+		self.guarded('deactivate', t, deactivate)
+		def reactivate():
+			site.must('plugin', 'activate', self.slug)
+			return self.assert_pages(site, 'reactivated')
+		self.guarded('reactivate', t, reactivate)
+		if self.a.profile == 'dev':
+			return site
+		def uninstall():
+			has = (site.dir / 'wp-content/plugins' / self.slug / 'uninstall.php').exists()
+			site.must('plugin', 'uninstall', self.slug, '--deactivate')
+			u = self.cfg.get('uninstall', {})
+			left = [o for o in u.get('options_removed', []) if site.wp('option', 'get', o)[0] == 0]
+			assert not left, 'options left after uninstall: ' + ', '.join(left)
+			lost = [o for o in u.get('options_kept', []) if site.wp('option', 'get', o)[0] != 0]
+			assert not lost, 'options the plugin promises to keep were deleted: ' + ', '.join(lost)
+			if u.get('cron_cleared'):
+				hooks = site.wp('cron', 'event', 'list', '--fields=hook', '--format=csv')[1]
+				stale = [h for h in u['cron_cleared'] if h in hooks]
+				assert not stale, 'cron left after uninstall: ' + ', '.join(stale)
+			fatal = site.new_log(self.slug)[0]
+			assert not fatal, 'PHP fatal: ' + tail(fatal[0], 2)
+			return 'uninstall.php ran' if has else 'no uninstall.php'
+		self.guarded('uninstall', t, uninstall)
+		return site
+
+	def functional(self, site):
+		f = self.cfg.get('functional')
+		if not f:
+			return SKIP, 'none declared'
+		for cmd in f.get('setup', []):
+			site.must(*shlex.split(cmd))
+		failed, files = [], f.get('files', [])
+		for item in files:
+			rel, extra = (item, []) if isinstance(item, str) else (item['file'], item.get('args', []))
+			code, out, err = site.wp('eval-file', str(self.source / rel), *extra, env=f.get('env', {}), timeout=300)
+			if code or re.search(r'\bFAIL', out):
+				failed.append('%s: %s' % (rel.split('/')[-1], tail(err or out, 1)[:160]))
+		for cmd in f.get('teardown', []):
+			site.wp(*shlex.split(cmd))
+		site.new_log(self.slug)
+		assert not failed, '%d of %d: %s' % (len(failed), len(files), '; '.join(failed[:4]))
+		return '%d test file(s) against the installed ZIP' % len(files)
+
+	def a11y(self, site):
+		pw = os.environ.get('ACE_QA_PLAYWRIGHT') or next(iter(glob.glob('/var/www/html/*/node_modules/playwright/package.json')), '')
+		axe = CACHE / ('axe-core-%s.min.js' % ENV['AXE_CORE_VERSION'])
+		if not pw or not shutil.which('node'):
+			return SKIP, 'Playwright or Node not available (set ACE_QA_PLAYWRIGHT)'
+		if not axe.exists():
+			try:
+				CACHE.mkdir(parents=True, exist_ok=True)
+				axe.write_bytes(urllib.request.urlopen('https://unpkg.com/axe-core@%s/axe.min.js' % ENV['AXE_CORE_VERSION'], timeout=60).read())
+			except Exception as e:
+				raise Infra('axe-core download failed: %s' % e)
+		urls = ['http://%s%s' % (site.HOST, p) for p in self.cfg['a11y']]
+		def scan():
+			code, out, err = run(['node', str(HERE / 'lib' / 'a11y.mjs'), str(axe), 'MAP %s 127.0.0.1:%d' % (site.HOST, site.port)] + urls, env=dict(os.environ, ACE_QA_PLAYWRIGHT=pw, ACE_QA_CHROMIUM=os.environ.get('ACE_QA_CHROMIUM') or next(iter(sorted(glob.glob(str(Path.home() / '.cache/ms-playwright/chromium-*/chrome-linux*/chrome')))[::-1]), '')), timeout=300)
+			if code:
+				raise Infra('axe run failed: ' + tail(err, 3))
+			return json.loads(out.strip().splitlines()[-1])
+		site.must('plugin', 'deactivate', self.slug)
+		before = scan()
+		site.must('plugin', 'activate', self.slug)
+		after = scan()
+		new, preexisting = [], 0
+		for url, res in after.items():
+			for rule, count in res['violations'].items():
+				was = before.get(url, {}).get('violations', {}).get(rule, 0)
+				if count > was:
+					new.append('%s %s (+%d)' % (url.split(site.HOST)[-1], rule, count - was))
+				preexisting += min(count, was)
+		assert not new, 'new WCAG 2.1 AA violations with the plugin active: ' + ', '.join(new)
+		return '%d page(s), no new violations (%d theme/core node(s) already failing, not ours)' % (len(urls), preexisting)
+
+	def plugin_check(self, rig):
+		site = rig.site('plugin-check', 'latest')
+		t = 'latest %s' % site.version
+		def go():
+			site.must('plugin', 'install', 'plugin-check', '--version=%s' % ENV['PLUGIN_CHECK_VERSION'], '--activate', infra=True)
+			site.must('plugin', 'install', str(self.zip), '--force')
+			code, out, err = site.wp('plugin', 'check', self.slug, '--format=json', timeout=1200)
+			errors, warnings, first = 0, 0, []
+			for line in out.splitlines():
+				if line.startswith('['):
+					for item in json.loads(line):
+						if item.get('type') == 'ERROR':
+							errors += 1
+							first.append('%s:%s %s' % (item.get('file', '?'), item.get('line', '?'), item.get('code')))
+						else:
+							warnings += 1
+			if code and not errors and 'Checks complete' not in out + err and 'Success' not in out + err and out.strip() == '':
+				raise Infra('plugin check did not run: ' + tail(err))
+			assert not errors, '%d error(s), %d warning(s): %s' % (errors, warnings, '; '.join(first[:5]))
+			return '0 errors, %d warning(s) (Plugin Check %s)' % (warnings, ENV['PLUGIN_CHECK_VERSION'])
+		self.guarded('Plugin Check', t, go)
+
+	def previous_zip(self, work):
+		for source in self.cfg.get('upgrade_from', []):
+			try:
+				if 'path' in source:
+					found = sorted((p for p in glob.glob(str(self.source / source['path'])) if self.version not in Path(p).name), key=os.path.getmtime)
+					if found:
+						return found[-1], Path(found[-1]).name
+				if 'github_release' in source:
+					api = 'https://api.github.com/repos/%s/releases?per_page=10' % source['github_release']
+					for rel in json.loads(urllib.request.urlopen(urllib.request.Request(api, headers={'User-Agent': 'ace-plugin-qa'}), timeout=30).read()):
+						if rel.get('draft') or rel.get('prerelease') or rel['tag_name'].lstrip('v') == self.version:
+							continue
+						asset = next((a for a in rel['assets'] if a['name'].endswith('.zip')), None)
+						if asset:
+							dest = work / asset['name']
+							dest.write_bytes(urllib.request.urlopen(asset['browser_download_url'], timeout=120).read())
+							return str(dest), '%s %s' % (source['github_release'], rel['tag_name'])
+				if 'wporg' in source:
+					return source['wporg'], 'wordpress.org ' + source['wporg']
+			except Exception as e:
+				raise Infra('fetching the previous version failed: %s' % e)
+		return None, None
+
+	def upgrade(self, rig, label, version, work):
+		old, name = self.previous_zip(work)
+		if not old:
+			self.record('upgrade from previous', label, SKIP, 'no upgrade_from source declared or found')
+			return
+		site = rig.site('upgrade-' + label, version)
+		t = '%s %s' % (label, site.version)
+		def go():
+			self.install_zip(site, old)
+			before = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
+			self.assert_pages(site, 'old version')
+			site.must('plugin', 'install', str(self.zip), '--force')
+			after = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
+			assert after == self.version, 'version after upgrade is %s' % after
+			assert site.wp('plugin', 'is-active', self.slug)[0] == 0, 'plugin not active after upgrade'
+			self.assert_pages(site, 'after upgrade')
+			self.activation_contract(site)
+			return '%s -> %s (%s)' % (before, after, name)
+		self.guarded('upgrade from previous', t, go)
+
+	def multisite(self, rig, label, version):
+		if self.cfg.get('multisite') is False:
+			self.record('multisite', label, SKIP, 'plugin declares no multisite support')
+			return
+		site = rig.site('ms-' + label, version, multisite=True)
+		t = '%s %s' % (label, site.version)
+		def go():
+			site.must('site', 'create', '--slug=second', '--title=Second QA site')
+			network = self.headers.get('Network', '').lower() == 'true' or self.cfg.get('multisite') == 'network'
+			site.must('plugin', 'install', str(self.zip), '--force')
+			if network:
+				site.must('plugin', 'activate', self.slug, '--network')
+			else:
+				for url in ('http://site.test/', 'http://second.site.test/'):
+					site.must('plugin', 'activate', self.slug, '--url=%s' % url)
+			self.assert_pages(site, 'main site')
+			code, _ = site.get('/', host='second.site.test')
+			assert code == 200, 'second site front page HTTP %s' % code
+			fatal = site.new_log(self.slug)[0]
+			assert not fatal, 'PHP fatal: ' + tail(fatal[0], 2)
+			self.activation_contract(site, url='http://second.site.test/')
+			site.must('plugin', 'deactivate', self.slug, *(['--network'] if network else ['--url=http://second.site.test/']))
+			self.assert_pages(site, 'after deactivate', active=not network)
+			return '%s activation on 2 sites' % ('network' if network else 'per-site')
+		self.guarded('multisite', t, go)
+
+	def upstream(self, rig, label, version, work):
+		t = label
+		def go():
+			runner = ensure_runner()
+			fixtures = work / 'fixtures'
+			if not fixtures.exists():
+				shutil.copytree(work / 'unzipped', fixtures)
+			db = 'upstream_' + label
+			rig.sql('DROP DATABASE IF EXISTS `%s`; CREATE DATABASE `%s`' % (db, db))
+			cmd = ['bash', str(runner / 'test-plugins.sh'), '--no-docker', '--wp-version=%s' % version, '--db-host=%s' % rig.db_host,
+				'--db-name=%s' % db, '--db-user=%s' % rig.db_user, '--db-pass=%s' % rig.db_pass, '--port=%d' % free_port(),
+				'--fixtures=%s' % fixtures, self.slug]
+			code, out, err = run(cmd, env=dict(rig.env, GITHUB_STEP_SUMMARY=''), timeout=1800)
+			(work / ('upstream-%s.log' % label)).write_text(out + '\n--- stderr ---\n' + err)
+			row = re.search(r'^%s\s+(\S+)\s+(PASS|FAIL|SKIPPED)\s*(.*)$' % re.escape(self.slug), out, re.M)
+			ver = re.search(r'WordPress (\S+) / PHP (\S+):', out)
+			if not row:
+				raise Infra('runner produced no result: ' + tail(err or out, 3))
+			detail = 'WordPress %s, PHP %s. %s' % (ver.group(1) if ver else version, ver.group(2) if ver else '?', row.group(3).strip())
+			return {'PASS': PASS, 'FAIL': FAIL, 'SKIPPED': SKIP}[row.group(2)], detail.strip()
+		self.guarded('core compatibility runner', t, go)
+
+	# -- orchestration
+	def run(self):
+		work = Path(tempfile.mkdtemp(prefix='ace-qa-', dir=self.a.scratch))
+		self.work = work
+		with zipfile.ZipFile(self.zip) as z:
+			z.extractall(work / 'unzipped')
+		rig = None
+		try:
+			self.package_checks()
+			self.php_lint(work)
+			rig = Rig(work / 'rig', self.a.php, self.a.db_host, self.a.db_user, self.a.db_pass)
+			self.rig_bin = rig.bin
+			self.source_tests()
+			targets = [('latest', 'latest')] if self.a.profile == 'dev' else [('latest', 'latest'), ('nightly', 'nightly')]
+			if self.a.wp:
+				targets = [(v, v) for v in self.a.wp.split(',')]
+			for label, version in targets:
+				try:
+					self.lifecycle(rig, label, version)
+					if self.a.profile != 'dev':
+						self.upgrade(rig, label, version, work)
+						self.multisite(rig, label, version)
+						self.upstream(rig, label, version, work)
+				except Infra as e:
+					self.record('environment', label, INFRA, str(e))
+			if self.a.profile != 'dev':
+				try:
+					self.plugin_check(rig)
+				except Infra as e:
+					self.record('Plugin Check', 'latest', INFRA, str(e))
+			else:
+				for c in ('upgrade from previous', 'multisite', 'core compatibility runner', 'Plugin Check', 'functional tests', 'accessibility (axe)', 'uninstall', 'nightly'):
+					self.record(c, '-', SKIP, 'dev profile; run --profile release for the full suite')
+		except Infra as e:
+			self.record('environment', 'rig', INFRA, str(e))
+		finally:
+			if rig:
+				rig.close()
+			if not self.a.keep:
+				shutil.rmtree(work, ignore_errors=True)
+		return self.report()
+
+	def classify(self):
+		stable = {(r['check']): r['status'] for r in self.results if r['target'].startswith('latest')}
+		for r in self.results:
+			if r['status'] == FAIL:
+				r['kind'] = 'nightly-only' if r['target'].startswith('nightly') and stable.get(r['check']) == PASS else 'regression'
+			elif r['status'] == INFRA:
+				r['kind'] = 'infrastructure'
+
+	def report(self):
+		self.classify()
+		self.meta['finished'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+		self.meta['php_versions'] = {'rig': run([self.a.php, '-r', 'echo PHP_VERSION;'])[1]}
+		out = Path(self.a.out or (self.zip.parent / 'qa' / ('%s-%s' % (self.slug, self.version))))
+		out.mkdir(parents=True, exist_ok=True)
+		(out / 'report.json').write_text(json.dumps({'meta': self.meta, 'results': self.results}, indent=2))
+		count = lambda s: sum(1 for r in self.results if r['status'] == s)
+		bad = lambda k: [r for r in self.results if r.get('kind') == k]
+		m = self.meta
+		lines = ['# %s %s: %s profile' % (m['plugin'], m['version'], m['profile']), '',
+			'| | |', '|---|---|',
+			'| Package | `%s` |' % Path(m['zip']).name, '| ZIP sha256 | `%s` |' % m['sha256'],
+			'| WordPress | %s |' % ', '.join('%s = %s' % kv for kv in m['wordpress'].items()),
+			'| PHP (rig) | %s |' % m['php_versions']['rig'],
+			'| Core runner | wordpress-develop `%s` (tools/plugin-compatibility) |' % m['runner_revision'][:12],
+			'| Plugin Check | %s |' % m['plugin_check'], '| Host | %s |' % m['host'], '| Run | %s to %s |' % (m['started'], m['finished']), '',
+			'**%d passed, %d failed, %d skipped, %d infrastructure.** Skips are not passes.' % (count(PASS), count(FAIL), count(SKIP), count(INFRA)), '']
+		for title, kind, hint in (('Regressions (fix before release)', 'regression', ''),
+				('Nightly-only failures (pass on stable; check whether core changed or the plugin needs a forward fix)', 'nightly-only', ''),
+				('Infrastructure failures (the environment broke, not the plugin; rerun)', 'infrastructure', '')):
+			items = bad(kind)
+			if items:
+				lines += ['## ' + title, ''] + ['- **%s** (%s): %s' % (r['check'], r['target'], r['detail']) for r in items] + ['']
+		lines += ['## All checks', '', '| Check | Target | Outcome | Detail |', '|---|---|---|---|']
+		lines += ['| %s | %s | %s | %s |' % (r['check'], r['target'], r['status'] + (' (%s)' % r['kind'] if r.get('kind') else ''),
+			r['detail'].replace('|', '\\|')[:300]) for r in self.results]
+		(out / 'report.md').write_text('\n'.join(lines) + '\n')
+		if os.environ.get('GITHUB_STEP_SUMMARY'):
+			with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+				f.write('\n'.join(lines) + '\n')
+		print('\nReport: %s' % (out / 'report.md'))
+		if bad('regression') or (self.a.strict_nightly and bad('nightly-only')):
+			return 1
+		return 2 if bad('infrastructure') else 0
+
+
+def ensure_runner():
+	rev = ENV['UPSTREAM_REV']
+	dest = CACHE / ('wordpress-develop-' + rev[:12])
+	runner = dest / 'tools' / 'plugin-compatibility'
+	if not (runner / 'test-plugins.sh').exists():
+		dest.mkdir(parents=True, exist_ok=True)
+		for cmd in (['git', 'init', '-q'], ['git', 'remote', 'add', 'origin', ENV['UPSTREAM_REPO']], ['git', 'sparse-checkout', 'set', 'tools/plugin-compatibility'],
+				['git', 'fetch', '-q', '--depth=1', '--filter=blob:none', 'origin', rev], ['git', 'checkout', '-q', 'FETCH_HEAD']):
+			code, out, err = run(cmd, cwd=dest, timeout=600)
+			if code and 'remote origin already exists' not in err:
+				shutil.rmtree(dest, ignore_errors=True)
+				raise Infra('fetching the core runner failed: %s' % tail(err))
+	got = run(['git', 'rev-parse', 'HEAD'], cwd=dest)[1].strip()
+	if got != rev:
+		raise Infra('runner cache holds %s, expected %s' % (got, rev))
+	helptext = run(['bash', str(runner / 'test-plugins.sh'), '--help'])[1]
+	missing = [o for o in ENV['UPSTREAM_OPTIONS'].split() if o not in helptext]
+	if missing:
+		raise Infra('pinned runner no longer documents %s' % ' '.join(missing))
+	return runner
+
+
+def self_test(args):
+	"""Run the runner's own broken-on-purpose fixtures in our no-Docker rig, against its expected results."""
+	runner = ensure_runner()
+	work = Path(tempfile.mkdtemp(prefix='ace-qa-self-', dir=args.scratch))
+	rig = Rig(work / 'rig', args.php, args.db_host, args.db_user, args.db_pass)
+	try:
+		rig.sql('CREATE DATABASE selftest')
+		code, out, err = run(['bash', str(runner / 'test-plugins.sh'), '--no-docker', '--wp-version=%s' % (args.wp or 'latest'),
+			'--db-host=%s' % rig.db_host, '--db-name=selftest', '--db-user=%s' % rig.db_user, '--db-pass=%s' % rig.db_pass,
+			'--port=%d' % free_port(), '--fixtures=%s' % (runner / 'fixtures'), '--expect=%s' % (runner / 'fixtures' / 'expected.txt')],
+			env=rig.env, timeout=3600)
+		print(out[-4000:], err[-2000:])
+		return code
+	finally:
+		rig.close()
+		if not args.keep:
+			shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+	p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	p.add_argument('--zip', help='the built plugin ZIP to test')
+	p.add_argument('--source', default='.', help='plugin source checkout holding .ace-plugin-qa.json (default: .)')
+	p.add_argument('--profile', choices=['dev', 'release'], default='release')
+	p.add_argument('--wp', help='comma-separated WordPress versions instead of latest,nightly (e.g. 7.2-RC1)')
+	p.add_argument('--php', default=os.environ.get('ACE_QA_PHP', 'php8.4' if shutil.which('php8.4') else 'php'), help='PHP binary for the WordPress rig')
+	p.add_argument('--db-host', help='use this MySQL/MariaDB (host:port) instead of a private MariaDB, e.g. a CI service')
+	p.add_argument('--db-user', default='root')
+	p.add_argument('--db-pass', default='')
+	p.add_argument('--out', help='report directory (default: <zip dir>/qa/<slug>-<version>)')
+	p.add_argument('--scratch', default=os.environ.get('ACE_QA_SCRATCH'), help='where disposable environments live (default: system temp)')
+	p.add_argument('--keep', action='store_true', help='leave the disposable environments in place for debugging')
+	p.add_argument('--strict-nightly', action='store_true', help='nightly-only failures fail the run')
+	p.add_argument('--self-test', action='store_true', help='run the pinned runner against its own fixtures')
+	a = p.parse_args()
+	if a.self_test:
+		sys.exit(self_test(a))
+	if not a.zip:
+		p.error('--zip is required')
+	sys.exit(Suite(a).run())
+
+
+if __name__ == '__main__':
+	main()

@@ -1,0 +1,5 @@
+{
+  "activation": { "options": ["ace_qa_fixture_version"], "rest": ["/ace-qa-fixture/v1"] },
+  "a11y": ["/"],
+  "multisite": true
+}
