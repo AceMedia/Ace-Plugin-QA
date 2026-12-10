@@ -114,7 +114,21 @@ jobs:
           php-version: ${{ inputs.php }}
           extensions: mysqli, simplexml, zip, gd, intl
           coverage: none
-          tools: wp-cli
+          tools: none
+
+      # WP-CLI from its official release, pinned and checked against the published SHA-512, so a failed or
+      # altered download stops the job here instead of surfacing later as an infrastructure failure.
+      - name: WP-CLI
+        env:
+          WP_CLI_VERSION: 3.0.1
+          WP_CLI_SHA512: 1483f4d6e463633adf961044b8dee3d231e74a5b44351cc37705ae42d48314262bd8f026218347211fab8b515d270f678d9665b97359de90c050403c70b6b66d
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wp-cli.phar" "https://github.com/wp-cli/wp-cli/releases/download/v${WP_CLI_VERSION}/wp-cli-${WP_CLI_VERSION}.phar"
+          echo "${WP_CLI_SHA512}  $RUNNER_TEMP/wp-cli.phar" | sha512sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/wp-cli.phar" "$RUNNER_TEMP/bin/wp"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/wp" --info
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
