@@ -232,7 +232,7 @@ class Suite:
 		self.meta = {'plugin': self.headers.get('Plugin Name', self.slug), 'slug': self.slug, 'version': self.version,
 			'zip': str(self.zip), 'sha256': self.sha, 'profile': args.profile, 'runner_revision': ENV['UPSTREAM_REV'],
 			'plugin_check': ENV['PLUGIN_CHECK_VERSION'], 'started': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
-			'layout': 'flat (no top folder)' if self.flat else 'single top folder',
+			'layout': 'flat (no top folder): wp-admin uploads name the folder after the file, but `wp plugin install` gives it a random suffix' if self.flat else 'single top folder',
 			'host': '%s %s' % (os.uname().sysname, os.uname().machine), 'rig_php': args.php, 'wordpress': {}}
 
 	# -- bookkeeping
@@ -538,6 +538,8 @@ class Suite:
 				old_slug = tops.pop() if len(tops) == 1 and any('/' in n for n in z.namelist()) else re.sub(r'-\d[\w.]*$', '', Path(old).stem)
 				assert old_slug == self.slug, ('%s installs as folder "%s" but this ZIP installs as "%s": WordPress treats them as '
 					'two plugins, so sites would not upgrade in place' % (name, old_slug, self.slug))
+			if old.endswith('.zip') and os.path.exists(old) and old_slug != Path(old).stem and not any('/' in n for n in zipfile.ZipFile(old).namelist()):
+				old = str(wrap_flat(Path(old), old_slug, work / 'previous'))
 			self.install_zip(site, old)
 			before = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
 			self.assert_pages(site, 'old version')
@@ -605,10 +607,9 @@ class Suite:
 		with zipfile.ZipFile(self.zip) as z:
 			z.extractall(work / 'unzipped' / self.slug if self.flat else work / 'unzipped')
 		if self.flat:
-			# Install from a copy named for the slug, as WordPress would name the folder.
-			named = work / ('%s.zip' % self.slug)
-			shutil.copy(self.zip, named)
-			self.install_source = named
+			# WP-CLI installs a flat ZIP into a folder named after its random temporary file, so wrap it in the
+			# folder that an upload through wp-admin would get. The report notes the layout.
+			self.install_source = wrap_flat(self.zip, self.slug, work)
 		else:
 			self.install_source = self.zip
 		rig = None
@@ -690,6 +691,15 @@ class Suite:
 		if bad('regression') or (self.a.strict_nightly and bad('nightly-only')):
 			return 1
 		return 2 if bad('infrastructure') else 0
+
+
+def wrap_flat(zip_path, slug, work):
+	work.mkdir(parents=True, exist_ok=True)
+	out = work / ('%s.zip' % slug)
+	with zipfile.ZipFile(zip_path) as src, zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as dst:
+		for item in src.infolist():
+			dst.writestr(slug + '/' + item.filename, src.read(item))
+	return out
 
 
 def ensure_runner():

@@ -1,11 +1,12 @@
-# Reusable: call it from any Ace plugin repository.
+# Reusable: call it from any plugin repository. Pin a commit SHA, and pass the same SHA as qa-ref:
 #
 #   jobs:
 #     qa:
-#       uses: AceMedia/Ace-Plugin-QA/.github/workflows/plugin-qa.yml@<pinned sha>
+#       uses: AceMedia/Ace-Plugin-QA/.github/workflows/plugin-qa.yml@<commit sha>
 #       with:
-#         build: python3 scripts/build-release.py
-#         zip: dist/my-plugin-*.zip
+#         build: npm ci && npm run plugin-zip
+#         zip: my-plugin.zip
+#         qa-ref: <commit sha>
 #
 # The plugin repository holds .ace-plugin-qa.json; see docs/CONFIG.md.
 name: Ace plugin QA
@@ -37,7 +38,7 @@ on:
         type: string
         default: '8.4'
       qa-ref:
-        description: Ace-Plugin-QA revision to use
+        description: Ace-Plugin-QA revision whose harness runs. Set it to the same commit SHA as the uses ref.
         type: string
         default: main
       strict-nightly:
@@ -142,7 +143,14 @@ jobs:
           WP: ${{ inputs.wp }}
           STRICT: ${{ inputs.strict-nightly }}
         run: |
-          zip=$(ls ${{ inputs.zip }} | head -n 1)
+          # Exactly one ZIP, so the report can never describe a different package from the one shipped.
+          shopt -s nullglob
+          matches=( ${{ inputs.zip }} )
+          if [ "${#matches[@]}" -ne 1 ]; then
+            echo "::error::zip input '${{ inputs.zip }}' matched ${#matches[@]} files: ${matches[*]}"
+            exit 1
+          fi
+          zip="${matches[0]}"
           args=(--zip "$zip" --source "${{ inputs.source }}" --profile "$PROFILE" --db-host 127.0.0.1:3306 --db-pass root --out qa-report)
           [ -n "$WP" ] && args+=(--wp "$WP")
           [ "$STRICT" = true ] && args+=(--strict-nightly)
