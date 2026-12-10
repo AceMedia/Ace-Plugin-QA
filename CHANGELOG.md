@@ -14,3 +14,5 @@ No release has been tagged yet. Changes are listed by date; pin a commit SHA unt
   a different folder fails.
 - Private GitHub releases can be the upgrade source, read with `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`.
 - The reusable workflow stops unless the `zip` input matches exactly one file.
+- `--only plugin-check` for quick fix-and-recheck loops; the full Plugin Check output is saved as `plugin-check.txt`.
+- A plugin folder that is not a WordPress.org-style slug (such as `MyPlugin`) is handed to the Core runner under its lower-case name, and the report says so.

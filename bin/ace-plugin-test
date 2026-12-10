@@ -475,6 +475,7 @@ class Suite:
 			site.must('plugin', 'install', 'plugin-check', '--version=%s' % ENV['PLUGIN_CHECK_VERSION'], '--activate', infra=True)
 			site.must('plugin', 'install', str(self.install_source), '--force')
 			code, out, err = site.wp('plugin', 'check', self.slug, '--format=json', timeout=1200)
+			self.plugin_check_output = out
 			errors, warnings, first, current = 0, 0, [], '?'
 			for line in out.splitlines():
 				if line.startswith('FILE:'):
@@ -584,21 +585,26 @@ class Suite:
 		t = label
 		def go():
 			runner = ensure_runner()
+			# The runner only takes WordPress.org-style slugs (lower case), so a folder such as "MyPlugin" is
+			# handed to it under its lower-case name. The code tested is identical.
+			runner_slug = re.sub(r'[^a-z0-9-]', '-', self.slug.lower())
 			fixtures = work / 'fixtures'
 			if not fixtures.exists():
-				shutil.copytree(work / 'unzipped', fixtures)
+				fixtures.mkdir()
+				shutil.copytree(work / 'unzipped' / self.slug, fixtures / runner_slug)
 			db = 'upstream_' + label
 			rig.sql('DROP DATABASE IF EXISTS `%s`; CREATE DATABASE `%s`' % (db, db))
 			cmd = ['bash', str(runner / 'test-plugins.sh'), '--no-docker', '--wp-version=%s' % version, '--db-host=%s' % rig.db_host,
 				'--db-name=%s' % db, '--db-user=%s' % rig.db_user, '--db-pass=%s' % rig.db_pass, '--port=%d' % free_port(),
-				'--fixtures=%s' % fixtures, self.slug]
+				'--fixtures=%s' % fixtures, runner_slug]
 			code, out, err = run(cmd, env=dict(rig.env, GITHUB_STEP_SUMMARY=''), timeout=1800)
 			(work / ('upstream-%s.log' % label)).write_text(out + '\n--- stderr ---\n' + err)
-			row = re.search(r'^%s\s+(\S+)\s+(PASS|FAIL|SKIPPED)\s*(.*)$' % re.escape(self.slug), out, re.M)
+			row = re.search(r'^%s\s+(\S+)\s+(PASS|FAIL|SKIPPED)\s*(.*)$' % re.escape(runner_slug), out, re.M)
 			ver = re.search(r'WordPress (\S+) / PHP (\S+):', out)
 			if not row:
 				raise Infra('runner produced no result: ' + tail(err or out, 3))
-			detail = 'WordPress %s, PHP %s. %s' % (ver.group(1) if ver else version, ver.group(2) if ver else '?', row.group(3).strip())
+			alias = 'Tested as "%s": the runner needs a lower-case slug. ' % runner_slug if runner_slug != self.slug else ''
+			detail = alias + 'WordPress %s, PHP %s. %s' % (ver.group(1) if ver else version, ver.group(2) if ver else '?', row.group(3).strip())
 			return {'PASS': PASS, 'FAIL': FAIL, 'SKIPPED': SKIP}[row.group(2)], detail.strip()
 		self.guarded('core compatibility runner', t, go)
 
@@ -616,6 +622,10 @@ class Suite:
 			self.install_source = self.zip
 		rig = None
 		try:
+			if self.a.only == 'plugin-check':
+				rig = Rig(work / 'rig', self.a.php, self.a.db_host, self.a.db_user, self.a.db_pass)
+				self.plugin_check(rig)
+				return self.report()
 			self.package_checks()
 			self.php_lint(work)
 			rig = Rig(work / 'rig', self.a.php, self.a.db_host, self.a.db_user, self.a.db_pass)
@@ -664,6 +674,8 @@ class Suite:
 		self.meta['php_versions'] = {'rig': run([self.a.php, '-r', 'echo PHP_VERSION;'])[1]}
 		out = Path(self.a.out or (self.zip.parent / 'qa' / ('%s-%s' % (self.slug, self.version))))
 		out.mkdir(parents=True, exist_ok=True)
+		if getattr(self, 'plugin_check_output', None):
+			(out / 'plugin-check.txt').write_text(self.plugin_check_output)
 		(out / 'report.json').write_text(json.dumps({'meta': self.meta, 'results': self.results}, indent=2))
 		count = lambda s: sum(1 for r in self.results if r['status'] == s)
 		bad = lambda k: [r for r in self.results if r.get('kind') == k]
@@ -758,6 +770,7 @@ def main():
 	p.add_argument('--out', help='report directory (default: <zip dir>/qa/<slug>-<version>)')
 	p.add_argument('--scratch', default=os.environ.get('ACE_QA_SCRATCH'), help='where disposable environments live (default: system temp)')
 	p.add_argument('--keep', action='store_true', help='leave the disposable environments in place for debugging')
+	p.add_argument('--only', choices=['plugin-check'], help='run just one check, for quick fix-and-recheck loops')
 	p.add_argument('--strict-nightly', action='store_true', help='nightly-only failures fail the run')
 	p.add_argument('--self-test', action='store_true', help='run the pinned runner against its own fixtures')
 	a = p.parse_args()
