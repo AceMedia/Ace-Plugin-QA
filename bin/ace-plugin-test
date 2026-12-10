@@ -436,7 +436,7 @@ class Suite:
 		return '%d test file(s) against the installed ZIP' % len(files)
 
 	def a11y(self, site):
-		pw = os.environ.get('ACE_QA_PLAYWRIGHT') or next(iter(glob.glob('/var/www/html/*/node_modules/playwright/package.json')), '')
+		pw = os.environ.get('ACE_QA_PLAYWRIGHT') or next(iter(glob.glob(os.path.expanduser(os.environ.get('ACE_QA_PLAYWRIGHT_SEARCH', '~/node_modules/playwright/package.json')))), '')
 		axe = CACHE / ('axe-core-%s.min.js' % ENV['AXE_CORE_VERSION'])
 		if not pw or not shutil.which('node'):
 			return SKIP, 'Playwright or Node not available (set ACE_QA_PLAYWRIGHT)'

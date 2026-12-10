@@ -29,7 +29,7 @@ From the plugin's source checkout, after building its ZIP:
 
 Needs Python 3, PHP with `mysqli` and SimpleXML (`--php php8.4`; default `php8.4` when present), WP-CLI,
 `curl`, and MariaDB server binaries, or `--db-host host:port --db-pass ...` for an existing server (CI).
-Node and Playwright are optional (set `ACE_QA_PLAYWRIGHT` to a `playwright/package.json`); without them the
+Node and Playwright are optional (set `ACE_QA_PLAYWRIGHT` to a `playwright/package.json`, or `ACE_QA_PLAYWRIGHT_SEARCH` to a glob for one); without them the
 accessibility check is a skip. Downloads (WordPress, Plugin Check, axe-core, the runner) are cached in
 `~/.cache/ace-plugin-qa`.
 
