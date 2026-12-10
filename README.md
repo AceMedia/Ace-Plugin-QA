@@ -1,7 +1,12 @@
 # Ace Plugin QA
 
-One command that tests a built WordPress plugin ZIP the way it will be installed, against current stable
-WordPress and the latest nightly, each in a disposable environment. Shared by every Ace plugin.
+A quality assurance toolkit for WordPress plugin authors. Point one command at your plugin's release ZIP and
+it tests that exact package the way users and reviewers will meet it: against current stable WordPress and
+the latest nightly, each in a disposable environment, with official Plugin Check, and with one readable
+report that tells you what to fix before you submit to WordPress.org or ship a release.
+
+Free and GPL. It works for any plugin, not only ours; it is also the release gate for the
+[Ace plugin suite](https://kit.acemedia.ninja/).
 
 It runs the [WordPress Core plugin compatibility runner](https://make.wordpress.org/core/2026/12/03/testing-popular-plugins-against-new-versions-of-wordpress/)
 (`tools/plugin-compatibility/test-plugins.sh` from `wordpress-develop`, pinned in `lib/upstream.env`) through
@@ -37,6 +42,14 @@ Output: `report.md` and `report.json` beside the ZIP in `qa/<slug>-<version>/`, 
 step summary in CI. Outcomes are PASS, FAIL, SKIP and INFRA; failures are labelled `regression`,
 `nightly-only` (passes on stable) or `infrastructure`. Exit 0 clean, 1 regression (or a nightly-only
 failure with `--strict-nightly`), 2 infrastructure only.
+
+## Why it helps you through review
+
+- Plugin Check runs on the ZIP you will upload, so packaging mistakes (stray dev files, headers, prefixes)
+  show up before a reviewer sees them.
+- Activation, uninstall and upgrade run on a clean site, which is where reviewers and the core runner look.
+- Nightly WordPress is tested separately, so a breaking core change is visible weeks before release, and
+  is never confused with a bug of yours or a flaky environment.
 
 ## Adopting it in a plugin
 
