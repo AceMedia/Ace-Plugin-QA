@@ -69,12 +69,44 @@ jobs:
           path: .ace-plugin-qa
           persist-credentials: false
 
-      # Every lint version, so the matrix in the report has no skips on CI.
-      - name: PHP versions for lint
-        run: |
-          sudo add-apt-repository -y ppa:ondrej/php > /dev/null
-          sudo apt-get install -y -qq php7.4-cli php8.0-cli php8.1-cli php8.2-cli php8.3-cli php8.5-cli > /dev/null
+      # Every lint version, so the report has no lint skips on CI. setup-php leaves each one installed as phpX.Y.
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '7.4'
+          coverage: none
+          tools: none
 
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.0'
+          coverage: none
+          tools: none
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.1'
+          coverage: none
+          tools: none
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.2'
+          coverage: none
+          tools: none
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.3'
+          coverage: none
+          tools: none
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.5'
+          coverage: none
+          tools: none
+
+      # The rig PHP last, so it is the default `php`.
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ inputs.php }}
@@ -113,7 +145,7 @@ jobs:
           python3 .ace-plugin-qa/bin/ace-plugin-test "${args[@]}"
 
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 (bump to a Node 24 release when one is pinned)
         with:
           name: plugin-qa-report
           path: qa-report/
