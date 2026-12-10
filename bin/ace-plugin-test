@@ -539,8 +539,10 @@ class Suite:
 				assert old_slug == self.slug, ('%s installs as folder "%s" but this ZIP installs as "%s": WordPress treats them as '
 					'two plugins, so sites would not upgrade in place' % (name, old_slug, self.slug))
 			if old.endswith('.zip') and os.path.exists(old) and old_slug != Path(old).stem and not any('/' in n for n in zipfile.ZipFile(old).namelist()):
-				old = str(wrap_flat(Path(old), old_slug, work / 'previous'))
-			self.install_zip(site, old)
+				install_old = str(wrap_flat(Path(old), old_slug, work / 'previous'))
+			else:
+				install_old = old
+			self.install_zip(site, install_old)
 			before = site.wp('plugin', 'get', self.slug, '--field=version')[1].strip()
 			self.assert_pages(site, 'old version')
 			site.must('plugin', 'install', str(self.install_source), '--force')
