@@ -601,7 +601,7 @@ class Suite:
 			rig.sql('DROP DATABASE IF EXISTS `%s`; CREATE DATABASE `%s`' % (db, db))
 			cmd = ['bash', str(runner / 'test-plugins.sh'), '--no-docker', '--wp-version=%s' % version, '--db-host=%s' % rig.db_host,
 				'--db-name=%s' % db, '--db-user=%s' % rig.db_user, '--db-pass=%s' % rig.db_pass, '--port=%d' % free_port(),
-				'--fixtures=%s' % fixtures, runner_slug]
+				'--plugin-dir=%s' % fixtures, runner_slug]
 			code, out, err = run(cmd, env=dict(rig.env, GITHUB_STEP_SUMMARY=''), timeout=1800)
 			(work / ('upstream-%s.log' % label)).write_text(out + '\n--- stderr ---\n' + err)
 			row = re.search(r'^%s\s+(\S+)\s+(PASS|FAIL|SKIPPED)\s*(.*)$' % re.escape(runner_slug), out, re.M)
