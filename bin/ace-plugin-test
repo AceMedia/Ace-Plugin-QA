@@ -256,9 +256,10 @@ class Suite:
 	def read_zip(self):
 		with zipfile.ZipFile(self.zip) as z:
 			tops = {n.split('/')[0] for n in z.namelist()}
-			# A flat ZIP (wp-scripts plugin-zip's default) installs into a folder named after the ZIP file.
+			# A flat ZIP (wp-scripts plugin-zip's default) installs into a folder named after the whole ZIP file name,
+			# version and all, when uploaded in wp-admin.
 			self.flat = len(tops) != 1 or not any('/' in n for n in z.namelist())
-			slug = re.sub(r'-\d[\w.]*$', '', self.zip.stem) if self.flat else tops.pop()
+			slug = self.zip.stem if self.flat else tops.pop()
 			depth = 0 if self.flat else 1
 			for name in z.namelist():
 				if name.count('/') == depth and name.endswith('.php'):
@@ -533,13 +534,17 @@ class Suite:
 		site = rig.site('upgrade-' + label, version)
 		t = '%s %s' % (label, site.version)
 		def go():
+			old_flat = False
 			if old.endswith('.zip') and os.path.exists(old):
 				with zipfile.ZipFile(old) as z:
-					tops = {n.split('/')[0] for n in z.namelist()}
-				old_slug = tops.pop() if len(tops) == 1 and any('/' in n for n in z.namelist()) else re.sub(r'-\d[\w.]*$', '', Path(old).stem)
+					names = z.namelist()
+				tops = {n.split('/')[0] for n in names}
+				# Flat: more than one entry at the top, or no folders at all (the same test as for the new ZIP).
+				old_flat = len(tops) != 1 or not any('/' in n for n in names)
+				old_slug = Path(old).stem if old_flat else tops.pop()
 				assert old_slug == self.slug, ('%s installs as folder "%s" but this ZIP installs as "%s": WordPress treats them as '
 					'two plugins, so sites would not upgrade in place' % (name, old_slug, self.slug))
-			if old.endswith('.zip') and os.path.exists(old) and old_slug != Path(old).stem and not any('/' in n for n in zipfile.ZipFile(old).namelist()):
+			if old_flat:
 				install_old = str(wrap_flat(Path(old), old_slug, work / 'previous'))
 			else:
 				install_old = old

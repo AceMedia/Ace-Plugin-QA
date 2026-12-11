@@ -23,9 +23,10 @@ Every key is optional. `{zip}`, `{slug}` and `{version}` are substituted in comm
 | `uninstall.options_kept` | Options the plugin deliberately keeps on uninstall. |
 | `uninstall.cron_cleared` | Cron hooks that must be gone after uninstall. |
 
-Flat ZIPs (no top folder, the `wp-scripts plugin-zip` default) are supported: WordPress names the folder after
-the ZIP file, so the slug is the file name without its version. The upgrade check fails if the previous release
-installs into a different folder, because sites would then not upgrade in place.
+Flat ZIPs (no top folder, the `wp-scripts plugin-zip` default) are tested as wp-admin installs them: in a folder
+named after the whole ZIP file name, version included. WordPress.org's convention is one lower-case hyphenated name
+for the ZIP's top folder, the plugin slug and the text domain, so prefer a ZIP with that top folder. The upgrade
+check fails if the previous release installs into a different folder, because sites would then not upgrade in place.
 
 ## A fuller example
 
